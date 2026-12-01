@@ -5,7 +5,8 @@
 // the WCAG contrast of every text tier and accent against the grounds it sits on.
 //   node scripts/check.mjs            # every *.json beside this script's parent
 //   node scripts/check.mjs --quiet    # exit code only
-//   node scripts/check.mjs --skin skin.json   # a skin package's manifest: each scheme's token set
+//   node scripts/check.mjs --skin skin.json   # a skin package's manifest: each scheme's token set,
+//                                             # an unset text tier or ground measured at its stock value
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,31 @@ if (!list) throw new Error("COLOR_TOKEN_NAMES not found in shared-types/color-th
 const NAMES = [...list[1].matchAll(/"(--[a-z0-9-]+)"/g)].map((m) => m[1]);
 const ID = /^[a-z][a-z0-9-]{1,40}$/;
 const VALUE = /^[A-Za-z0-9#%.,\s()/+-]{1,120}$/;
+// For --skin: the stock text tiers and grounds per scheme (tokens.css) and the floor the GUI
+// holds each text tier to, read from the same mirror's contrast.ts. The GUI fills a skin's
+// unset ones with these before it measures (below).
+function readStock() {
+  const src = readFileSync(join(pkg, "..", "shared-types", "contrast.ts"), "utf8");
+  const block = /STOCK_TEXT_TOKENS[\s\S]*?= \{([\s\S]*?)\n\};/.exec(src);
+  const stock = Object.fromEntries(
+    [...(block?.[1] ?? "").matchAll(/(dark|light): \{([^}]*)\}/g)].map((m) => [
+      m[1],
+      Object.fromEntries([...m[2].matchAll(/"(--[a-z0-9-]+)": "([^"]+)"/g)].map((e) => [e[1], e[2]])),
+    ]),
+  );
+  const tiers = /TEXT_TIERS[^=]*= \[([\s\S]*?)\];/.exec(src);
+  const floors = Object.fromEntries(
+    [...(tiers?.[1] ?? "").matchAll(/\["(--[a-z0-9-]+)", ([\d.]+)\]/g)].map((m) => [m[1], +m[2]]),
+  );
+  const need = ["--bg", "--bg-2", "--fg", "--fg-2", "--fg-3", "--fg-4"];
+  for (const scheme of ["dark", "light"])
+    for (const k of need)
+      if (!stock[scheme]?.[k])
+        throw new Error(`STOCK_TEXT_TOKENS.${scheme}["${k}"] not found in shared-types/contrast.ts`);
+  for (const k of need.slice(2))
+    if (!floors[k]) throw new Error(`TEXT_TIERS ${k} not found in shared-types/contrast.ts`);
+  return { stock, floors };
+}
 
 function parseColorTheme(d) {
   if (!d || typeof d !== "object" || Array.isArray(d)) return { error: "not an object" };
@@ -139,6 +165,7 @@ const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const STYLE = ["--font-ui", "--font-mono", "--radius", "--radius-sm", "--hairline"];
 const skinArg = process.argv.indexOf("--skin");
 const inputs = [];
+const skinStock = skinArg >= 0 ? readStock() : { stock: {}, floors: {} };
 if (skinArg >= 0) {
   const label = process.argv[skinArg + 1];
   const m = readJson(resolve(label), label);
@@ -176,8 +203,9 @@ for (const [f, doc] of inputs) {
     console.log(
       `\n${f}  (${res.theme.name}, ${res.theme.scheme})  ${Object.keys(t).length}/${NAMES.length} tokens${missing.length ? `, missing ${missing.join(" ")}` : ""}`,
     );
-  // A token the theme does not set is nothing to measure (the header lists it). One it sets
-  // but the GUI could not read is named once and fails the run, so no pair is skipped silently.
+  // A token the theme does not set is nothing to measure (the header lists it), except where
+  // a skin's pair is stock-filled (below). One it sets but the GUI could not read is named
+  // once and fails the run, so no pair is skipped silently.
   const unmeasured = new Set();
   const color = (k) => {
     if (t[k] === undefined) return null;
@@ -202,16 +230,27 @@ for (const [f, doc] of inputs) {
     const c = parseCssColor(v);
     if (c?.clipped) console.log(`  note: ${k} ${v} is outside sRGB and will clip`);
   }
-  for (const [fg, bg, floor] of PAIRS) {
-    const a = color(fg),
-      b = color(bg);
-    if (!a || !b) continue;
-    const r = ratio(a, b);
+  // A skin is drawn over the stock scheme: the GUI's skin listing (textTierWarnings in its
+  // shared/contrast.ts) fills a text tier or ground the skin leaves unset with the stock value
+  // and warns when the pair falls under the GUI's floor for that tier. --skin measures those
+  // pairs the same way, against the same floor, and marks the filled side "(stock)"; a pair
+  // the skin sets both sides of keeps this script's own floor, and one it sets neither side
+  // of is the stock scheme's and is skipped, as there.
+  const stock = skinStock.stock[res.theme.scheme] ?? {};
+  for (const [fg, bg, pairFloor] of PAIRS) {
+    const fill = fg in stock && bg in stock && (t[fg] === undefined) !== (t[bg] === undefined);
+    const pick = (k) =>
+      fill && t[k] === undefined ? { c: parseCssColor(stock[k]), label: `${k} (stock)` } : { c: color(k), label: k };
+    const a = pick(fg),
+      b = pick(bg);
+    if (!a.c || !b.c) continue;
+    const floor = fill ? (skinStock.floors[fg] ?? pairFloor) : pairFloor;
+    const r = ratio(a.c, b.c);
     const ok = r >= floor;
     if (!ok) failed = true;
     if (!quiet || !ok)
       console.log(
-        `  ${ok ? "ok  " : "LOW "} ${fg.padEnd(18)} on ${bg.padEnd(18)} ${r.toFixed(2).padStart(6)}  (≥ ${floor})`,
+        `  ${ok ? "ok  " : "LOW "} ${a.label.padEnd(18)} on ${b.label.padEnd(18)} ${r.toFixed(2).padStart(6)}  (≥ ${floor})`,
       );
   }
 }
