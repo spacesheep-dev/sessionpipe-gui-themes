@@ -8,6 +8,14 @@ All notable changes to the packages in `sessionpipe-gui-themes`. The format foll
 
 ### Changed
 
+- **`@sessionpipe-gui/theme-types`**: the GUI's contracts as of 0.8.15. `composePrompt` takes
+  `(message, items)` and writes only paths on the GUI's own machine, never a URL with the
+  board's key, and `ThemeApi.control.attach` says the same; `splitAttachments` also reads a
+  machine's saved-files block and spacesheep's Talk block. The focus ring is held to 3:1
+  (`MARKS`, `--focus` in `STOCK_TEXT_TOKENS`), and the built-in skins' `--focus` is the ink
+  colour. `api.ts` adds arrangements, `UploadedFile`, `LocalMachineSettings`, the `limited`
+  relay state, the `unconfirmed` outcome and `unfollowed` / `unheard` on a control row,
+  among others.
 - **`@sessionpipe-gui/theme-types`**: the GUI's contracts as of 0.8.0: `--tint` and
   `--tint-fg` among the color tokens, `ThemeApi.control.compose`, `bundled` and `disabled`
   on the installed skin and plugin listings, and the 0.8.0 wire types in `api.ts`

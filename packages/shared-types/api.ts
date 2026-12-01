@@ -64,7 +64,15 @@ export interface ProtocolSession {
   /** `<harness>:<id>` of the session this one was started or resumed for (sessionpipe
    *  `ask` / a handoff): lineage across harnesses, never authority. Absent otherwise. */
   delegated_by?: string;
+  /** The name of the person's rule the machine's daemon started or resumed this run for
+   *  (sessionpipe triggers, CONTROL.md §14.9; TRIGGER_NAME_RE), on every event of that run.
+   *  Lineage, never authority; a rule is no session, so never `launched_by`. */
+  triggered_by?: string;
 }
+
+/** A trigger's name, as a rule is named (sessionpipe CONTROL.md §14, PROTOCOL.md §3):
+ *  lowercase letters, digits, `_` and `-`, at most 40, starting with a letter or a digit. */
+export const TRIGGER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
 /** The GUI's reading of a session's state (spec §1: made from the facts, never sent).
  *  needs_you: an attention is open. working: a turn started and nothing ended it, with
@@ -154,6 +162,15 @@ export interface SessionSummary {
   /** `session.delegated_by`: the session this one was started for (`sessionpipe ask`, or
    *  a handoff). Lineage like `parentId`, across harnesses; never authority. */
   delegatedBy?: SessionKey;
+  /** `session.triggered_by`: the name of the rule whose run is the newest, in the session's
+   *  own order (seq): the last unbroken stretch of events carrying one name (server/store/
+   *  triggers.ts). Only the name: the rule itself stays on its computer. Lineage, never
+   *  authority. */
+  triggeredBy?: string;
+  /** Set with `triggeredBy`, from the first `session.started` of that run: `start` (source
+   *  `startup`: the rule started the session), `continue` (`resume`: it continued one), or
+   *  `unknown` (another source, or no start read). */
+  triggeredFrom?: "start" | "continue" | "unknown";
 
   state: SessionState;
   /** When the current state began (ISO). */
@@ -312,7 +329,8 @@ export interface Delegation {
  *  3+ tool.ended were `ok: false`. loop: within the last 10 tool.started the same tool
  *  ran 3+ times on an identical input (tier 3 only). compacting: 2+ context.compacted
  *  within COMPACTING_WINDOW_MS of the last event. gap: seqs are missing behind the
- *  highest one for longer than GAP_AFTER_MS (they clear when they arrive). */
+ *  highest one for longer than GAP_AFTER_MS (they clear when they arrive). spacesheep
+ *  thins what it relays, so its events open no hole. */
 export type SessionFlagKind = "slow_tool" | "error_streak" | "loop" | "compacting" | "gap";
 
 export interface SessionFlag {
@@ -594,8 +612,9 @@ export const MODEL_MAX = 100;
 export const validModel = (m: unknown): m is string =>
   typeof m === "string" && m.length >= 1 && m.length <= MODEL_MAX && MODEL_RE.test(m);
 
-/** One file a `start` names (CONTROL.md §3.1 `files`): the receiver holds the bytes under
- *  `sha256` (base64url, 43 characters) and the machine fetches them with its token. */
+/** One file a `start` or a `prompt` names (CONTROL.md §3.1 `files`): the receiver holds the
+ *  bytes under `sha256` (base64url, 43 characters) and the machine fetches them with its
+ *  token. */
 export interface StartFile {
   name: string;
   type: string;
@@ -606,6 +625,27 @@ export interface StartFile {
 export const START_FILES_MAX = 10;
 export const START_FILE_MAX_BYTES = 26_214_400;
 export const START_FILES_TOTAL_BYTES = 52_428_800;
+/** CONTROL.md §3.1's rule for a file's name (NFC), or why it is broken: what the receiver's
+ *  precheck holds a command's `files` to, and both files routes hold an upload's name to. */
+export function fileNameProblem(name: string): string | null {
+  if (
+    name.length < 1 ||
+    name.length > 200 ||
+    name === "." ||
+    name === ".." ||
+    name.startsWith(".") ||
+    [...name].some((c) => c === "/" || c === "\\" || c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f)
+  )
+    return "a file's name is 1 to 200 characters, no slash, no control character, no leading dot";
+  return null;
+}
+/** What POST ROUTES.ui.control + "/files" answers: the entry a signed command names, and
+ *  for a picture (PNG, JPEG, GIF, WebP) its size in pixels, read from its own bytes. Only
+ *  the four fields of `StartFile` go into a command; an older receiver sends no pixels. */
+export interface UploadedFile extends StartFile {
+  width?: number;
+  height?: number;
+}
 
 export interface Stats {
   events: number;
@@ -632,6 +672,8 @@ export interface Snapshot {
   marks?: Marks;
   /** Each account's newest usage limits; present on the stream's first frame. */
   limits?: LimitsEntry[];
+  /** How the person arranged the session tree; present on the stream's first frame. */
+  arrangement?: Arrangement;
 }
 
 /** A server plugin's suggested answer to an open permission (shared/plugin-api.ts). Advice
@@ -670,6 +712,8 @@ export type StreamMessage =
   | { kind: "marks"; marks: Marks }
   /** Every account's usage limits after a change: the whole list (small, idempotent). */
   | { kind: "limits"; limits: LimitsEntry[] }
+  /** The whole arrangement after a change, numbered like `labels`. */
+  | { kind: "arrangement"; arrangement: Arrangement }
   /** A view's server-side state (THEME_ROUTES.state) was written; `etag` names the new
    *  version, so the page that wrote it can tell its own write from another device's. */
   | { kind: "viewState"; id: string; etag: string }
@@ -679,7 +723,10 @@ export type StreamMessage =
    *  has); `deleted` when it was taken away. */
   | { kind: "workflowRun"; run: WorkflowRun; deleted?: true }
   /** The saved workflows after a save or a delete (the whole list). */
-  | { kind: "workflows"; workflows: Workflow[] };
+  | { kind: "workflows"; workflows: Workflow[] }
+  /** What Info says has changed (the board's key, a spacesheep account): a page that
+   *  shows it reads `/api/ui/info` again. A stream that no longer has the key ends here. */
+  | { kind: "info" };
 
 // ---------- labels (the person's colour labels; GET / PATCH ROUTES.ui.labels) ----------
 
@@ -755,6 +802,65 @@ export interface MarksPatch {
 }
 
 export const EMPTY_MARKS: Marks = Object.freeze({ rev: 0, read: {}, unread: {} }) as Marks;
+
+// ---------- arrangement (the person's session tree; GET / PATCH ROUTES.ui.arrangement) ----------
+
+/** Placements the server keeps at most. */
+export const ARRANGEMENT_PLACED_MAX = 500;
+/** Pinned sessions the server keeps at most. */
+export const ARRANGEMENT_PINNED_MAX = 100;
+/** Custom folders the server keeps at most. */
+export const ARRANGEMENT_FOLDERS_MAX = 50;
+/** Longest custom folder name (characters after trimming). */
+export const ARRANGEMENT_FOLDER_NAME_MAX = 40;
+/** Custom session titles the server keeps at most. */
+export const ARRANGEMENT_TITLES_MAX = 500;
+/** Longest custom session title (characters after trimming). */
+export const ARRANGEMENT_TITLE_MAX = 120;
+/** A custom folder's id: lowercase slug or generated id, 1..40 chars. */
+export const FOLDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+
+/** One custom folder in the sidebar's Folders section. */
+export interface ArrangementFolder {
+  id: string;
+  name: string;
+  color?: LabelColor;
+}
+
+/** `<stateDir>/arrangement.json`, as the server serves it: where the person put sessions
+ *  in the tree, for their own eyes. Display only: it is never sent to a machine, never
+ *  changes what a session's events say (`delegatedBy`, `parentId`), and grants nothing.
+ *  shared/arrangement.ts has its rules. */
+export interface Arrangement {
+  /** Bumped on every change: a page drops a frame older than what it has. */
+  rev: number;
+  /** A session shown under another (`parent`), or at the top level (`null`) though its
+   *  events name a parent. A session not here follows what its events say. */
+  placed: Record<SessionKey, SessionKey | null>;
+  /** Pinned sessions, in the person's order. */
+  pinned: SessionKey[];
+  /** Custom folders, in the person's order. Omitted when empty for v1 compat. */
+  folders?: ArrangementFolder[];
+  /** Root session key -> custom folder id. Omitted when empty for v1 compat. */
+  inFolder?: Record<SessionKey, string>;
+  /** Custom session titles set by the person (display only). Omitted when empty for v1 compat. */
+  titles?: Record<SessionKey, string>;
+}
+
+/** A change (PATCH). `placed` sets placements, `follow` takes them away (the session
+ *  follows its events again), `pinned` is the whole new list, `folders` is the whole new
+ *  ordered list, `inFolder` merges folder memberships (`null` removes), and `titles` merges
+ *  custom session titles (`null` or empty clears back to automatic title). */
+export interface ArrangementPatch {
+  placed?: Record<SessionKey, SessionKey | null>;
+  follow?: SessionKey[];
+  pinned?: SessionKey[];
+  folders?: ArrangementFolder[];
+  inFolder?: Record<SessionKey, string | null>;
+  titles?: Record<SessionKey, string | null>;
+}
+
+export const EMPTY_ARRANGEMENT: Arrangement = Object.freeze({ rev: 0, placed: {}, pinned: [] }) as Arrangement;
 
 // ---------- usage limits (limits.observed; GET ROUTES.ui.limits) ----------
 
@@ -839,7 +945,8 @@ export interface DetailQuery {
   limit?: number;
   /** Slim events (big strings cut to a 2 KB preview) instead of the full lines from disk. */
   slim?: boolean;
-  /** With `slim`: a shorter cut, 200–2048 chars, for list pages. */
+  /** With `slim`: a shorter cut of tool input/output, 200–2048 chars, for list pages. The
+   *  turn's own words keep the 2 KB preview (an older receiver cuts them too). */
   preview?: number;
   /** Only this subagent's events (an AgentRun id): its subagent.started / .ended, the
    *  tool calls stamped with its `agent_id`, and the Agent / Task call that launched it.
@@ -938,6 +1045,18 @@ export interface ParsedSearch {
   notFilters: Partial<Record<SearchFilterKey, string[]>>;
   /** Keys that are not filters (`foo:` in `foo:bar`); that token was searched as text. */
   unknown: string[];
+  /** Only on a search answer: filter values that did not read (`since:someday`, `in:everything`),
+   *  by key (agent … until, in, source); each was left out of the search. Their keys are in
+   *  `unknown` too. */
+  bad?: SearchBadFilter[];
+}
+
+/** A filter whose value did not read: a date `since:`/`until:` can't use, or an `in:` or
+ *  `source:` value that names no field or index. */
+export interface SearchBadFilter {
+  key: SearchFilterKey;
+  /** As `filters`/`notFilters` hold it (`after:` is read as `since:`; a `-` is not kept). */
+  value: string;
 }
 
 /** Query of GET /api/ui/search/sessions. The whole query, filters included, is `q`. */
@@ -1044,6 +1163,9 @@ export interface SearchIndexStatus {
   skipped?: { harness: string; files: number; why: "zstd" | "unreadable" }[];
   /** A sentence, when `error`. */
   error?: string;
+  /** With `error`: history search is off, but its index could not be deleted (`error`
+   *  says why). It is tried again each time the indexer starts, and on Rebuild. */
+  historyLeft?: true;
   /** The viewer is on this machine (may toggle history, rebuild, reveal). Only on the
    *  GET /status and POST answers, never in the `searchIndex` stream frame. */
   local?: boolean;
@@ -1254,8 +1376,9 @@ export interface SpacesheepSourceStatus {
   /** The relay cursor: the last seq read. */
   cursor: number;
   /** `ok` after a good poll; `unauthorized` when the key was revoked; `offline` when the
-   *  origin can't be reached; `gap` when the relay no longer holds the cursor's past. */
-  state: "starting" | "ok" | "unauthorized" | "offline" | "gap";
+   *  origin can't be reached; `limited` when it asked this app to wait (429, its
+   *  Retry-After followed); `gap` when the relay no longer holds the cursor's past. */
+  state: "starting" | "ok" | "unauthorized" | "offline" | "limited" | "gap";
   lastAt?: string;
   lastError?: string;
   /** The machines paired on spacesheep, as its hellos last said (names only here). */
@@ -1279,7 +1402,8 @@ export interface Info {
    *  the secure origin TLS mode serves (`Info.tls`); `public` the one a trusted reverse
    *  proxy on this machine serves from anywhere (`Info.remote`). */
   urls: { local: string; lan: string[]; https?: string; public?: string };
-  /** The `sessionpipe sink add …` line for another machine, with the LAN URL and the token. */
+  /** The `sessionpipe sink add …` line for another machine, with the LAN URL and the token.
+   *  Empty, as `sinkToken` is, for a caller that is not this computer (ui/index.ts infoFor). */
   sinkCommand: string;
   sinkToken: string;
   /** Appended as `?k=` to the LAN URL so a phone can open the UI; embedded in the QR. */
@@ -1312,6 +1436,28 @@ export interface Info {
   remote?: RemoteInfo;
 }
 
+/** Local `sessionpipe` CLI settings on the same device (GET/POST ROUTES.ui.localMachine,
+ *  loopback only). Never served to another device or through a reverse proxy. */
+export interface LocalMachineSettings {
+  installed: boolean;
+  machine?: string;
+  version?: string;
+  controlRunning?: boolean;
+  mode?: MachineMode;
+  folders?: string[];
+  ask?: boolean;
+  titles?: boolean;
+  autoUpdate?: boolean;
+}
+
+export type LocalMachinePatch =
+  | { kind: "mode"; mode: MachineMode }
+  | { kind: "ask"; on: boolean }
+  | { kind: "titles"; on: boolean }
+  | { kind: "autoUpdate"; on: boolean }
+  | { kind: "folder.add"; folder: string }
+  | { kind: "folder.remove"; folder: string };
+
 /** The GUI from outside the LAN. The proxy terminates https with a certificate browsers
  *  already trust, so no CA to install; it runs on this machine and forwards to the port,
  *  and the server trusts its `X-Forwarded-For` / `-Proto` / `-Host` on connections from
@@ -1321,7 +1467,8 @@ export interface RemoteInfo {
   /** The https origin, e.g. `https://laptop.tail1234.ts.net`; `Info.control.rpId` is its host. */
   url: string;
   host: string;
-  /** For a machine elsewhere: push events, and pair control, through the same url. */
+  /** For a machine elsewhere: push events, and pair control, through the same url. The
+   *  sink line is empty for a caller that is not this computer. */
   sinkCommand: string;
   connectCommand: string;
 }
@@ -1330,9 +1477,10 @@ export interface RemoteInfo {
 
 export type AttachmentType = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
 
-/** An image uploaded from the composer (POST ROUTES.ui.attachments). The control
- *  protocol carries text only, so the prompt names it instead: by `path` when the
- *  session runs on this machine, by `url` otherwise (shared/attachments.ts). */
+/** An image uploaded from the composer (POST ROUTES.ui.attachments) for a session whose
+ *  daemon takes no files on a prompt and runs on this machine: the prompt's text names it
+ *  by `path` (shared/attachments.ts). Every other machine gets pictures as the command's
+ *  `files` (`UploadedFile`), and nothing of them is in the text. */
 export interface Attachment {
   /** A ULID; the file is `<id>.<ext>` under `<stateDir>/attachments`. */
   id: string;
@@ -1340,17 +1488,19 @@ export interface Attachment {
   ext: "png" | "jpg" | "gif" | "webp";
   /** Absolute path on the machine the GUI runs on. */
   path: string;
-  /** Absolute URL another machine can fetch: the https origin when TLS is on, else the
-   *  first LAN URL, with `?k=<ui key>` so no cookie is needed. */
+  /** Where this board's own pages show it from: `/attachments/<id>.<ext>`, a path with no
+   *  origin and no key in it (the page's cookie or loopback lets it in). Never written into
+   *  a prompt. */
   url: string;
   width: number;
   height: number;
   bytes: number;
 }
 
-/** One image at most; the composer refuses a bigger file before uploading. */
+/** One image at most where the prompt names it by path; the composer refuses a bigger file
+ *  before uploading. A picture that goes as a file may be START_FILE_MAX_BYTES. */
 export const ATTACHMENT_MAX_BYTES = 8 * 1024 * 1024;
-/** Images per message. */
+/** Images per message, either way. */
 export const ATTACHMENTS_PER_MESSAGE = 6;
 export const ATTACHMENT_TYPES: Record<AttachmentType, Attachment["ext"]> = {
   "image/png": "png",
@@ -1358,6 +1508,15 @@ export const ATTACHMENT_TYPES: Record<AttachmentType, Attachment["ext"]> = {
   "image/gif": "gif",
   "image/webp": "webp",
 };
+/** What the composer and New session take as a picture before shrinking it
+ *  (web/src/control/shrink.ts): the four types above, and HEIC or HEIF, which are redrawn
+ *  as JPEG (a HEIC from Files or Finder may come with no type at all, and is known by its
+ *  name). */
+export const PICTURE_INPUT_TYPES: readonly string[] = [...Object.keys(ATTACHMENT_TYPES), "image/heic", "image/heif"];
+/** A picture is at most this big before it is shrunk; after, it is at most
+ *  START_FILE_MAX_BYTES where it goes as a file and ATTACHMENT_MAX_BYTES where the prompt
+ *  names its path. */
+export const PICTURE_INPUT_MAX_BYTES = 52_428_800;
 
 /** What a page needs to get a phone onto the https origin (ROUTES.trust explains the steps). */
 export interface TlsInfo {
@@ -1536,7 +1695,21 @@ export interface Applied {
  *  `key.add` (server/control/pool.ts); its fields are `pool_action`, `pool_account`,
  *  `pool_order` and `pool_code`. */
 export type ControlKind = "prompt" | "permission.answer" | "cancel" | "start" | "key.add" | "pool";
-export type ControlOutcome = "progress" | "taken" | "delivered" | "expired" | "unsupported" | "failed" | "refused";
+/** `unconfirmed` is this app's own, never a machine's ack: a send spacesheep carried whose
+ *  end nobody here can say. Either the computer took it and said nothing more within
+ *  spacesheep's day (server/control/remote.ts applyRemoteJobs; a later read of its job may
+ *  still settle it), or spacesheep took the send without naming its job, so there was never
+ *  anything to follow (enqueueRemote; the row's `code` is then `no_job`, and it is not
+ *  known that a computer took it). Final here; whether it ran is spacesheep's to say. */
+export type ControlOutcome =
+  | "progress"
+  | "taken"
+  | "delivered"
+  | "expired"
+  | "unsupported"
+  | "failed"
+  | "refused"
+  | "unconfirmed";
 
 /** A control message the receiver carries, as the UI sees it (never the raw signature). */
 export interface ControlActivity {
@@ -1548,8 +1721,21 @@ export interface ControlActivity {
   at: string;
   expiresAt: string;
   outcome?: ControlOutcome;
+  /** A send carried by spacesheep, waiting while this app follows no account that can say
+   *  how it went (disconnected): it is picked up again when that account connects. */
+  unfollowed?: "disconnected" | "revoked";
+  /** A send of a page on a spacesheep account whose answer nobody heard
+   *  (web/src/account/unheard.ts); a receiver never sets it. `asking`: it may have been
+   *  sent, and the page is finding out (the row waits, `detail` is what the app said of the
+   *  asking). `unsent`: no job was made of it: `status`, `reason`, `code` and `detail` are
+   *  the refusal a send answers with. `unknown`: nobody can say any more. Once spacesheep is
+   *  known to hold it, the row is a send like any other and says none of this. */
+  unheard?: { state: "asking" | "unsent" | "unknown"; status?: number; reason?: string };
   /** The delivery mode the machine acked, one of `DELIVERY_MODES`. */
   mode?: string;
+  /** A `permission.answer`'s prompt and decision, as signed (`for`, `decision`): every
+   *  surface reads from it which prompt has an answer out, also after a reload. */
+  answer?: { for: string; decision: "allow" | "deny" };
   code?: string;
   detail?: string;
   reply?: string;
@@ -1568,8 +1754,11 @@ export interface ControlActivity {
   /** A start's level and model, as signed (what was asked, never what ran). */
   permission?: StartPermission;
   model?: string;
-  /** A start's files, as signed. */
+  /** A start's files, or a prompt's (the pictures sent beside a message), as signed. */
   files?: StartFile[];
+  /** The signed command's nonce, on a row with files: the machine saves a prompt's files in
+   *  a folder of that name, so the list it adds to the message names it (shared/attachments.ts). */
+  nonce?: string;
   /** What the machine ran it with, from its `taken` / `delivered` ack (sessionpipe 0.10);
    *  `inherit` when it ran with no permission flag. */
   applied?: Applied;
@@ -1663,6 +1852,8 @@ export interface StepRun {
    *  signer rule and for a claim that never came back. */
   readyAt?: string;
   claimedAt?: string;
+  /** Latest run rev before an expired claim was re-offered; rejects stale claims after re-claim. */
+  claimedAfterRev?: number;
   sentAt?: string;
   endedAt?: string;
 }
@@ -1743,6 +1934,9 @@ export const ROUTES = {
     forget: "/api/ui/sessions",
     /** POST → { sinkToken } */
     rotateToken: "/api/ui/token/rotate",
+    /** POST, this computer only (loopback, or the run's secret: server/localDoor.ts) → 204:
+     *  a new UI key, in use at once; the old one is refused from then on. */
+    renewKey: "/api/ui/key/renew",
     /** POST { on: boolean } → Info.sources.demo */
     demo: "/api/ui/demo",
     /** GET → { link: SpacesheepSourceStatus | null, pending: SpacesheepConnectStart | null };
@@ -1751,10 +1945,18 @@ export const ROUTES = {
      *  POST …/device { key } → the app's device key asked to be trusted there: { code, devicesUrl, trustedOn };
      *  GET …/device?id= → { trustedOn, machines, pending }. */
     spacesheep: "/api/ui/spacesheep",
+    /** GET / POST, this computer only (loopback): read or change local `sessionpipe` CLI
+     *  settings (control mode, folders, ask, titles, automatic updates) on the same machine. */
+    localMachine: "/api/ui/local-machine",
     /** GET → image/svg+xml: the LAN URL with the UI key, for a phone camera. */
     qr: "/api/ui/qr.svg",
     /** Everything under it is the control channel's UI side (server/control/README.md),
-     *  POST /files among it: one file a start will carry, as the raw body → StartFile. */
+     *  POST /files?name=&machine= among it: one file a start or a prompt will carry, as the
+     *  raw body → UploadedFile. `machine`: the machine it is for; one paired on spacesheep
+     *  gets it from spacesheep, so the bytes go there and nothing is held here.
+     *  415 `not_an_image` for bytes that are not the picture their content-type says.
+     *  GET /files/:sha256 → a picture sent from here (PNG, JPEG, GIF or WebP), kept 30 days
+     *  for the page to draw; 404 `gone` once it is not kept, 404 `not_a_picture` for other types. */
     control: "/api/ui/control",
     /** GET → { viewers: Viewer[] } */
     viewers: "/api/ui/viewers",
@@ -1790,7 +1992,7 @@ export const ROUTES = {
      *  413 `too_large` over ATTACHMENT_MAX_BYTES, 415 `unsupported_type`, 400 `not_an_image`. */
     attachments: "/api/ui/attachments",
     /** GET → ExtrasResponse: the curated catalogue of official views, skins and plugins
-     *  with what is installed. POST /api/ui/extras/:id/install (loopback): install one
+     *  with what is installed. POST /api/ui/extras/:id/install (this computer): install one
      *  from npm; streams text/plain and ends with a line `ok` or `failed`. */
     extras: "/api/ui/extras",
     /** Connecting a phone (server/phone): GET → PhoneInfo; POST /tailscale (loopback:
@@ -1811,6 +2013,15 @@ export const ROUTES = {
     /** POST { key } (application/json) → 204: forget one entry's numbers (its next report
      *  brings it back), and a `limits` frame. 400 `malformed`, 404 `not_found`, 415 `json_only`. */
     limitsForget: "/api/ui/limits/forget",
+    /** POST {} (application/json) → 200 { limits, refreshed }: ask local usage sources (e.g.
+     *  Antigravity `agy`) for fresh numbers now. 415 `json_only`. */
+    limitsRefresh: "/api/ui/limits/refresh",
+    /** GET → Arrangement; PATCH ArrangementPatch (application/json) → Arrangement. 400
+     *  `malformed` (an unknown field, a key not in the store's shape) / `bad_place` (a
+     *  session under itself or its own descendant), 404 `not_found` (a session the store
+     *  does not know), 413 `too_many` (ARRANGEMENT_PLACED_MAX, ARRANGEMENT_PINNED_MAX) /
+     *  `too_large`, 415 `json_only`. Every change is an `arrangement` stream frame. */
+    arrangement: "/api/ui/arrangement",
     /** Workflows (server/orchestrate; ARCHITECTURE.md "UI API"), UI key like the rest.
      *  Every write takes JSON only, an empty POST too (415 `json_only`), and 403
      *  `cross_site` when the browser marks it from another site: a write here sets a
