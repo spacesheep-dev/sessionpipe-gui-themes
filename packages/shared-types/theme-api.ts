@@ -166,11 +166,12 @@ export interface ThemeApi {
       machineId: string,
       opts: { harness: string; cwd: string; text: string },
     ): Promise<ControlActivity & { session: SessionKey }>;
-    /** Upload an image (PNG, JPEG, GIF or WebP, ≤ 8 MB) to send beside a prompt. The
-     *  protocol carries text only: name the result in `text` the way
-     *  shared/attachments.ts `composePrompt` does (its `path` when the session runs on
-     *  the GUI's machine, its `url` otherwise), and the host draws it as a thumbnail.
-     *  Absent on older hosts. */
+    /** Upload an image (PNG, JPEG, GIF or WebP, ≤ 8 MB) to send beside a prompt to a
+     *  session on the machine the GUI runs on: name the result in `text` by its `path`,
+     *  the way shared/attachments.ts `composePrompt` does, and the host draws it as a
+     *  thumbnail. Its `url` is the host's own path to the image (`/attachments/<id>.<ext>`,
+     *  no origin and no key), for showing it in the view; it opens nothing from another
+     *  machine and does not belong in a prompt. Absent on older hosts. */
     attach?(file: Blob): Promise<Attachment>;
   };
 
@@ -210,8 +211,8 @@ export interface ThemeApi {
      *  action sheet, `title` / `subtitle` heading it; `"keyboard"` highlights the first item. */
     open(items: readonly ViewMenuItem[], at: { x: number; y: number }, opts?: ViewMenuOptions): void;
     /** The menu a session has everywhere else (Open as page, Open beside, Label ▸, Open
-     *  parent, Subagents ▸, Copy ▸, Forget…), with the view's own items after the open
-     *  group (`answer`, e.g. Allow / Deny) and before Copy (`extra`). */
+     *  parent, Subagents ▸, Copy ▸, Forget…), with the view's own items at its head
+     *  (`answer`, e.g. Allow / Deny) and before Copy (`extra`). */
     session(
       key: SessionKey,
       at: { x: number; y: number },
@@ -223,7 +224,8 @@ export interface ThemeApi {
   };
 
   /** The host's React and ReactDOM, for themes that want them without bundling their
-   *  own. A theme built with JSX can map `react` and `react-dom` to these. */
+   *  own. A theme built with JSX can map `react` and `react-dom` to these. React 19 (18
+   *  up to 0.8.5; `React.version` says which): no `ReactDOM.render` or `findDOMNode`. */
   react?: { React: unknown; ReactDOM: unknown; createRoot: unknown };
 
   /** Shared helpers the host already has: relative time, durations, titles. */
