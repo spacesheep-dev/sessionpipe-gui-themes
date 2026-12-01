@@ -14,6 +14,13 @@ All notable changes to the packages in `sessionpipe-gui-themes`. The format foll
   (`nothingHappened` and `isEmptySession`, `DELIVERY_MODES`, an ack's `copyOf`, an
   account's `signedIn`, and the `spacesheep` event source among them).
 
+### Fixed
+
+- **`@sessionpipe-gui/color-themes`**: `check.mjs --skin` measures a text tier or `--bg-2`
+  the skin leaves unset at its stock value, against the GUI's floor for that tier, as the
+  GUI's skin list does. A skin the GUI marks low contrast no longer passes the checker
+  with "all good".
+
 ## [0.3.0] - 2026-10-26
 
 ### Changed
