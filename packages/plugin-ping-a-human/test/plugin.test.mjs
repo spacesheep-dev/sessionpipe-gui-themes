@@ -300,6 +300,54 @@ describe("ping-a-human plugin", () => {
     assert.equal(ch.sent.length, 0);
   });
 
+  it("a queued ask whose prompt was answered at the desk, or whose session is gone, is not sent", async () => {
+    // A channel whose replies wait until the test lets them go, like a person who has not tapped.
+    const sent = [];
+    const gates = [];
+    const ch = {
+      sent,
+      async send(message, options) {
+        sent.push({ message, choices: options?.choices });
+        return { id: String(sent.length) };
+      },
+      awaitReply: () => new Promise((resolve) => gates.push(resolve)),
+    };
+    const one = (key, id) => session({ key, id, openAttentions: [permission(`perm-${id}`)] });
+    const sessions = {
+      "claude-code:a": one("claude-code:a", "a"),
+      "claude-code:b": one("claude-code:b", "b"),
+      "claude-code:d": one("claude-code:d", "d"),
+    };
+    const f = fakeApi({ botToken: TOKEN, chatId: "42", minSilenceS: 0 }, sessions);
+    const handle = await createPlugin({ createChannel: () => ch }).activate(f.api);
+    f.emit({ kind: "session", session: sessions["claude-code:a"] });
+    f.emit({ kind: "session", session: sessions["claude-code:b"] });
+    f.emit({ kind: "session", session: sessions["claude-code:d"] });
+    await tick();
+    assert.equal(sent.length, 1); // b and d wait behind a's reply
+    // While a's ask waits, b is answered at the desk and d's session leaves the store; then
+    // a's wait runs out.
+    sessions["claude-code:b"] = session({ key: "claude-code:b", id: "b", openAttentions: [], state: "working" });
+    f.emit({ kind: "session", session: sessions["claude-code:b"] });
+    delete sessions["claude-code:d"];
+    f.emit({ kind: "forgotten", key: "claude-code:d" });
+    gates[0]({ status: "timeout" });
+    await tick();
+    assert.equal(sent.length, 1);
+    assert.equal(gates.length, 1); // nothing waits on a reply for b or d
+    assert.ok(f.logs.some((l) => l.includes("no longer open") && l.includes("perm-b")));
+    assert.ok(f.logs.some((l) => l.includes("no longer open") && l.includes("perm-d")));
+    // The queue is free: the next prompt is asked at once.
+    sessions["claude-code:c"] = one("claude-code:c", "c");
+    f.emit({ kind: "session", session: sessions["claude-code:c"] });
+    await tick();
+    assert.equal(sent.length, 2);
+    assert.match(sent[1].message, /http:\/\/10\.0\.0\.5:7373\/s\/claude-code\/c/);
+    assert.deepEqual(sent[1].choices, ["Allow", "Deny"]);
+    gates[1]({ status: "timeout" });
+    handle.deactivate();
+  });
+
   it("keeps quiet in quiet hours and for machines not on the list", async () => {
     const ch = fakeChannel();
     const s = session({ openAttentions: [permission("perm-7")] });
