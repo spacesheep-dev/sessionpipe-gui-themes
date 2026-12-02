@@ -180,6 +180,13 @@ export function createPlugin(deps: Deps): Plugin {
         }
       };
 
+      /** The session as the store has it now, while the attention is still open there;
+       *  undefined once it was answered at the desk (or the session is gone). */
+      const stillOpen = (key: string, attentionId: string): SessionSummary | undefined => {
+        const session = api.sessions.get(key);
+        return session?.openAttentions.some((x) => x.attentionId === attentionId) ? session : undefined;
+      };
+
       /** A permission prompt with Allow / Deny buttons; the tap becomes a suggestion. */
       const ask = (session: SessionSummary, a: Attention, text: string): void => {
         if (quiet()) {
@@ -194,6 +201,12 @@ export function createPlugin(deps: Deps): Plugin {
         askQueue = askQueue
           .then(async () => {
             if (closed) return;
+            // An earlier ask may have waited up to REPLY_TIMEOUT_MS: a prompt answered at the
+            // desk meanwhile (or whose session is gone) sends nothing and waits on no reply.
+            if (!stillOpen(session.key, a.attentionId)) {
+              log("debug", "no longer open at its turn; not asked", { attention: a.attentionId });
+              return;
+            }
             const ref = await ch.send(text, { choices: ["Allow", "Deny"] });
             const reply = await ch.awaitReply({ timeoutMs: REPLY_TIMEOUT_MS, sinceRef: ref });
             if (closed) return;
@@ -221,8 +234,8 @@ export function createPlugin(deps: Deps): Plugin {
         const t = tracked.get(a.attentionId);
         if (t) t.timer = null;
         if (closed) return;
-        const session = api.sessions.get(key);
-        if (!session || !session.openAttentions.some((x) => x.attentionId === a.attentionId)) {
+        const session = stillOpen(key, a.attentionId);
+        if (!session) {
           tracked.delete(a.attentionId); // answered at the desk while we waited
           return;
         }
