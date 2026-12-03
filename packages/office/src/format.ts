@@ -18,7 +18,7 @@ export const STATE_HINT: Record<SessionState, string> = {
   working: "A turn is running and events are still arriving.",
   stale: "A turn started but nothing has arrived for over ten minutes.",
   idle: "The last turn ended; the session is open and waiting for a prompt.",
-  done: "Ended, or silent for six hours, or only known from backfill.",
+  done: "Ended, or silent for a day, or only known from backfill.",
 };
 
 export const ATTENTION_LABEL: Record<string, string> = {
@@ -43,6 +43,9 @@ const HARNESSES: Record<string, HarnessMark> = {
   "gemini-cli": { glyph: "Ge", label: "Gemini CLI", hue: 265 },
   antigravity: { glyph: "Ag", label: "Antigravity", hue: 300 },
   cursor: { glyph: "Cu", label: "Cursor", hue: 200 },
+  devin: { glyph: "De", label: "Devin", hue: 20 },
+  // Its hooks report sessions since sessionpipe 0.16; the hue is the one its name gave it before.
+  "grok-build": { glyph: "Gb", label: "Grok Build", hue: 168 },
   "copilot-cli": { glyph: "Cp", label: "Copilot CLI", hue: 230 },
   droid: { glyph: "Dr", label: "Droid", hue: 120 },
   kiro: { glyph: "Ki", label: "Kiro", hue: 330 },
@@ -50,17 +53,16 @@ const HARNESSES: Record<string, HarnessMark> = {
   conformance: { glyph: "Cf", label: "conformance", hue: 0 },
 };
 
-/** The GUI's harnessMark: known harnesses by name, others hashed to a hue and initialled. */
+/** The GUI's harnessMark: known harnesses by name, others hashed to a hue and initialled.
+ *  (The GUI also labels names from the ACP registry; the office has no such list.) */
 export function harnessMark(name: string): HarnessMark {
   const known = HARNESSES[name];
   if (known) return known;
   let h = 0;
   for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) % 360;
-  const letters = name
-    .split(/[-_.]/)
-    .map((p) => p[0] ?? "")
-    .join("")
-    .slice(0, 2);
+  const parts = name.split(/[-_.]/);
+  // One word gives its first two letters ("goose" → Go), several their initials (qwen-code → Qc).
+  const letters = (parts.length > 1 ? parts.map((p) => p[0] ?? "").join("") : name).slice(0, 2);
   return { glyph: letters ? letters[0]!.toUpperCase() + (letters[1] ?? "") : "?", label: name, hue: h };
 }
 
